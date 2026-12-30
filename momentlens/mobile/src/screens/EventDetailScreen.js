@@ -12,6 +12,7 @@ export default function EventDetailScreen({ route, navigation }) {
   const [event, setEvent] = useState(null);
   const [members, setMembers] = useState([]);
   const [invites, setInvites] = useState([]);
+  const [readiness, setReadiness] = useState(null);
   const [newSub, setNewSub] = useState('');
   const [error, setError] = useState('');
 
@@ -24,6 +25,7 @@ export default function EventDetailScreen({ route, navigation }) {
       if (ev.myRole === 'admin') {
         setMembers(await request(`/api/events/${eventId}/members`, { token }));
         setInvites(await request(`/api/events/${eventId}/invitations`, { token }));
+        setReadiness(await request(`/api/events/${eventId}/readiness`, { token }));
       }
       setError('');
     } catch (e) {
@@ -81,10 +83,30 @@ export default function EventDetailScreen({ route, navigation }) {
             <Button
               title={event.albumOpen ? 'Close album' : 'Open album'}
               variant={event.albumOpen ? 'danger' : 'primary'}
-              onPress={() => act(() => request(`/api/events/${eventId}/album`, { method: 'POST', token, body: { open: !event.albumOpen } }))}
+              onPress={() =>
+                act(async () => {
+                  // Opening never waits for AI. Warnings explain what stays hidden.
+                  const result = await request(`/api/events/${eventId}/album`, { method: 'POST', token, body: { open: !event.albumOpen } });
+                  if (result.albumOpen && result.warnings?.length) Alert.alert('Album opened', result.warnings.join('\n'));
+                })
+              }
             />
             <Button title="Manage photos and Do Not Publish" variant="secondary" onPress={() => navigation.navigate('Album', { eventId })} />
           </View>
+
+          {/* V2-01: readiness summary before opening (AC7) */}
+          {readiness && (
+            <View style={styles.card}>
+              <Text style={styles.h2}>AI readiness</Text>
+              <Text style={styles.text}>
+                {readiness.summary.total} photos · {readiness.summary.ready} ready · {readiness.summary.processing + readiness.summary.pending} processing · {readiness.summary.failed} failed · {readiness.summary.doNotPublish} Do Not Publish
+              </Text>
+              {readiness.warnings.map((w) => (
+                <Text key={w} style={{ color: colors.danger }}>{w}</Text>
+              ))}
+              <Text style={styles.muted}>Photos that are not ready stay hidden. The album never opens automatically.</Text>
+            </View>
+          )}
 
           {/* V1-07: venue check-in QR */}
           <View style={styles.card}>

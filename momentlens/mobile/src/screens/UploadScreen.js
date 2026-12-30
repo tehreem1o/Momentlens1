@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Alert, Pressable, ScrollView, Text, View } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import * as Location from 'expo-location';
@@ -7,14 +8,23 @@ import { useAuth } from '../AuthContext';
 import { photoForm, request } from '../api';
 import { Button, ErrorText, styles, colors } from '../ui';
 
-// V1-07: Guest capture and venue-verified upload. Camera works even outside the venue.
-// V1-08: Photographer upload from the device library, no venue check.
+// V1-07 / V2-02: Guest capture and venue-verified upload. Camera works anywhere.
+// V1-08 / V2-03: Photographer upload from the library, no venue check.
+// V2: each uploaded photo shows its AI processing status, with retry when processing failed.
+const STATUS_TEXT = {
+  pending: 'Waiting for processing',
+  processing: 'Processing faces',
+  ready: 'Ready',
+  failed: 'Processing failed',
+};
+
 export default function UploadScreen({ route }) {
   const { eventId } = route.params;
   const { token } = useAuth();
   const [event, setEvent] = useState(null);
   const [subEventId, setSubEventId] = useState(null);
-  const [queue, setQueue] = useState([]); // { key, photo, status, error }
+  const [queue, setQueue] = useState([]); // photos not yet sent: { key, photo, status, error }
+  const [uploads, setUploads] = useState([]); // server-side status of photos this user uploaded
   const [proof, setProof] = useState(null); // { lat, lng } or { checkinCode }
   const [verified, setVerified] = useState(false);
   const [error, setError] = useState('');
@@ -24,6 +34,7 @@ export default function UploadScreen({ route }) {
   const scanLock = useRef(false);
 
   const isGuest = event?.myRole === 'guest';
+  const anyInFlight = uploads.some((u) => u.processingStatus === 'pending' || u.processingStatus === 'processing');
 
   useEffect(() => {
     request(`/api/events/${eventId}`, { token })
@@ -31,13 +42,30 @@ export default function UploadScreen({ route }) {
       .catch((e) => setError(e.message));
   }, [eventId, token]);
 
+  const loadUploads = useCallback(async () => {
+    try {
+      setUploads(await request(`/api/events/${eventId}/my-uploads`, { token }));
+    } catch (e) {
+      setError(e.message);
+    }
+  }, [eventId, token]);
+
+  useFocusEffect(useCallback(() => { loadUploads(); }, [loadUploads]));
+
+  // While anything is still processing, refresh the statuses every 3 seconds.
+  useEffect(() => {
+    if (!anyInFlight) return undefined;
+    const timer = setInterval(loadUploads, 3000);
+    return () => clearInterval(timer);
+  }, [anyInFlight, loadUploads]);
+
   const enqueue = (photo) =>
     setQueue((q) => [...q, { key: `${Date.now()}-${Math.random()}`, photo, status: 'pending', error: '' }]);
 
   const setItem = (key, patch) =>
     setQueue((q) => q.map((i) => (i.key === key ? { ...i, ...patch } : i)));
 
-  // Guest verification: sends proof to the server, which decides.
+  // Guest verification: the server decides. Upload repeats the same proof.
   const verify = async (nextProof) => {
     try {
       await request(`/api/events/${eventId}/verify-venue`, { method: 'POST', token, body: nextProof });
@@ -50,7 +78,6 @@ export default function UploadScreen({ route }) {
       setError(e.message);
     }
   };
-  // verify() never throws, so it is safe to chain .finally() on it in the scanner.
 
   const verifyWithGps = async () => {
     const { status } = await Location.requestForegroundPermissionsAsync();
@@ -78,7 +105,8 @@ export default function UploadScreen({ route }) {
     }
   };
 
-  // Uploads pending items one by one. Failed items stay visible for a retry.
+  // Sends queued photos one at a time. A photo leaves the queue once the server accepts it.
+  // Its AI processing status is then tracked in "Your uploads".
   const uploadAll = async () => {
     if (uploading.current) return;
     uploading.current = true;
@@ -97,8 +125,18 @@ export default function UploadScreen({ route }) {
         setItem(item.key, { status: 'failed', error: e.message });
       }
     }
-    setQueue((q) => q.filter((i) => i.status !== 'done')); // completed uploads leave the queue
+    setQueue((q) => q.filter((i) => i.status !== 'done'));
     uploading.current = false;
+    loadUploads();
+  };
+
+  const retry = async (upload) => {
+    try {
+      await request(`/api/photos/${upload.id}/retry`, { method: 'POST', token });
+      loadUploads();
+    } catch (e) {
+      Alert.alert('Could not retry', e.message);
+    }
   };
 
   const canUpload = queue.some((i) => i.status !== 'done') && (!isGuest || verified);
@@ -178,14 +216,31 @@ export default function UploadScreen({ route }) {
         <Text style={styles.h2}>Upload queue ({queue.length})</Text>
         {queue.length === 0 && <Text style={styles.muted}>Nothing waiting to upload.</Text>}
         {queue.map((i) => (
-          <View key={i.key} style={styles.row}>
+          <Text key={i.key} style={styles.text}>
+            {i.photo.name} · {i.status === 'failed' ? `Failed: ${i.error}` : i.status === 'uploading' ? 'Sending' : 'Waiting'}
+          </Text>
+        ))}
+        <Button
+          title={queue.some((i) => i.status === 'failed') ? 'Retry uploads' : 'Upload'}
+          onPress={uploadAll}
+          disabled={!canUpload}
+        />
+        {isGuest && !verified && <Text style={[styles.muted, { color: colors.danger }]}>Verify at the venue before uploading.</Text>}
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.h2}>Your uploads</Text>
+        <Text style={styles.muted}>Faces are processed in the background. A photo is shown to Guests once it is ready.</Text>
+        {uploads.length === 0 && <Text style={styles.muted}>No uploads yet.</Text>}
+        {uploads.map((u) => (
+          <View key={u.id} style={styles.row}>
             <Text style={[styles.text, { flex: 1 }]}>
-              {i.photo.name} · {i.status === 'failed' ? `Failed: ${i.error}` : i.status === 'uploading' ? 'Uploading' : 'Waiting'}
+              {STATUS_TEXT[u.processingStatus] || u.processingStatus}
+              {u.processingStatus === 'failed' ? ` (${u.processingError || 'error'})` : ''}
             </Text>
+            {u.processingStatus === 'failed' && <Button title="Retry" variant="secondary" onPress={() => retry(u)} />}
           </View>
         ))}
-        <Button title={queue.some((i) => i.status === 'failed') ? 'Retry uploads' : 'Upload'} onPress={uploadAll} disabled={!canUpload} />
-        {isGuest && !verified && <Text style={[styles.muted, { color: colors.danger }]}>Verify at the venue before uploading.</Text>}
       </View>
 
       <ErrorText>{error}</ErrorText>

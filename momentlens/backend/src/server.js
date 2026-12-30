@@ -1,5 +1,4 @@
-// MomentLens Version 1.0 API.
-// Covers V1-01 to V1-10 of the Phase 1 requirements. No AI / face features (those are V2).
+// MomentLens API, Version 2.0 (V1 features plus AI processing, privacy variants and Find My Photos).
 const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
@@ -7,15 +6,17 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const fs = require('fs');
+const fsp = require('fs/promises');
 const path = require('path');
 const { data, save, id } = require('./db');
+const { UPLOAD_DIR, storedPath, removeStored } = require('./storage');
+const imaging = require('./imaging');
+const processing = require('./processing');
 
 const PORT = Number(process.env.PORT) || 4000;
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-only-change-me';
-const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, '..', 'uploads'));
 
-// Phase 1 refers to "approved" event, sub-event and reference-photo limits without giving numbers.
-// These values are placeholders and must be confirmed by the team.
+// Phase 1 refers to "approved" limits without numbers. These are placeholders to confirm with the team.
 const LIMITS = {
   eventsPerAdmin: 5,
   subEventsPerEvent: 10,
@@ -24,15 +25,13 @@ const LIMITS = {
 };
 const INVITE_ROLES = ['guest', 'photographer']; // an invitation can never grant Admin
 
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-
 const app = express();
 app.use(cors());
 app.use(express.json());
 
 const upload = multer({
   storage: multer.diskStorage({
-    destination: UPLOAD_DIR,
+    destination: path.join(UPLOAD_DIR, 'tmp'),
     filename: (_req, file, cb) => cb(null, id() + path.extname(file.originalname).toLowerCase()),
   }),
   limits: { fileSize: 15 * 1024 * 1024 },
@@ -44,7 +43,7 @@ const now = () => new Date().toISOString();
 const find = (list, key, value) => list.find((item) => item[key] === value);
 const fail = (res, status, message) => res.status(status).json({ error: message });
 const discard = (file) => file && fs.unlink(file.path, () => {});
-const removeStored = (filename) => filename && fs.unlink(path.join(UPLOAD_DIR, filename), () => {});
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const sign = (user) => jwt.sign({ sub: user.id }, JWT_SECRET, { expiresIn: '30d' });
 const publicUser = (u) => ({ id: u.id, name: u.name, email: u.email, hasProfilePhoto: !!u.profilePhoto });
 const membership = (eventId, userId) =>
@@ -70,7 +69,6 @@ function distanceM(a, b) {
 }
 
 // Venue verification controls Guest UPLOADS only (not camera access).
-// Accepted proof: the venue check-in QR code, or GPS inside the venue radius.
 function checkVenue(event, body = {}) {
   const code = String(body.checkinCode || '').trim().toUpperCase();
   if (code && code === event.checkinCode) return { ok: true, method: 'qr' };
@@ -98,7 +96,16 @@ function parseVenue(venue) {
   return { venue: { lat, lng, radiusM } };
 }
 
-// Authenticates the caller from the Bearer token. Role is always read from the server, never the client.
+// Reads an uploaded file and returns a normalized JPEG, or null if it is not a readable image.
+async function normalizeUpload(file) {
+  try {
+    return await imaging.normalize(await fsp.readFile(file.path));
+  } catch {
+    return null;
+  }
+}
+
+// Authenticates the caller. The role is always read from the server, never the client.
 function auth(req, res, next) {
   try {
     const payload = jwt.verify((req.headers.authorization || '').replace(/^Bearer /, ''), JWT_SECRET);
@@ -126,8 +133,28 @@ function getMembership(req, res, eventId, roles = null) {
   return m;
 }
 
+// Readiness summary for Admin (V2-01, AC7) and the warnings shown before and after opening.
+function readinessOf(eventId) {
+  const photos = data.photos.filter((p) => p.eventId === eventId);
+  const count = (status) => photos.filter((p) => p.processingStatus === status).length;
+  const summary = {
+    total: photos.length,
+    ready: count('ready'),
+    pending: count('pending'),
+    processing: count('processing'),
+    failed: count('failed'),
+    doNotPublish: photos.filter((p) => p.doNotPublish).length,
+  };
+  const warnings = [];
+  if (summary.failed) warnings.push(`${summary.failed} photo(s) failed AI processing and stay hidden from Guests.`);
+  if (summary.pending + summary.processing) {
+    warnings.push(`${summary.pending + summary.processing} photo(s) are still processing and stay hidden until ready.`);
+  }
+  return { summary, warnings };
+}
+
 // ---------- auth and profile (V1-01, V1-10) ----------
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', wrap(async (req, res) => {
   const { name, email, password } = req.body || {};
   if (!name?.trim() || !email?.trim() || typeof password !== 'string' || password.length < 8) {
     return fail(res, 400, 'Enter your name, email and a password of at least 8 characters.');
@@ -143,16 +170,16 @@ app.post('/api/auth/register', async (req, res) => {
   data.users.push(user);
   save();
   res.status(201).json({ token: sign(user), user: publicUser(user) });
-});
+}));
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', wrap(async (req, res) => {
   const { email, password } = req.body || {};
   const user = find(data.users, 'email', String(email || '').trim().toLowerCase());
   if (!user || !(await bcrypt.compare(String(password || ''), user.passwordHash))) {
     return fail(res, 401, 'Incorrect email or password.');
   }
   res.json({ token: sign(user), user: publicUser(user) });
-});
+}));
 
 app.get('/api/me', auth, (req, res) => res.json(publicUser(req.user)));
 
@@ -164,17 +191,22 @@ app.patch('/api/me', auth, (req, res) => {
   res.json(publicUser(req.user));
 });
 
-app.post('/api/me/photo', auth, upload.single('photo'), (req, res) => {
+app.post('/api/me/photo', auth, upload.single('photo'), wrap(async (req, res) => {
   if (!req.file) return fail(res, 400, 'Please choose an image.');
-  removeStored(req.user.profilePhoto);
-  req.user.profilePhoto = req.file.filename;
+  const jpeg = await normalizeUpload(req.file);
+  discard(req.file);
+  if (!jpeg) return fail(res, 400, 'That file is not a readable photo.');
+  const file = `${id()}.jpg`;
+  await fsp.writeFile(storedPath('profiles', file), jpeg);
+  removeStored('profiles', req.user.profilePhoto);
+  req.user.profilePhoto = file;
   save();
   res.json(publicUser(req.user));
-});
+}));
 
 app.get('/api/me/photo', auth, (req, res) => {
   if (!req.user.profilePhoto) return fail(res, 404, 'No profile photo yet.');
-  res.sendFile(path.join(UPLOAD_DIR, req.user.profilePhoto));
+  res.sendFile(storedPath('profiles', req.user.profilePhoto));
 });
 
 // ---------- events and sub-events (V1-03) ----------
@@ -192,7 +224,7 @@ app.post('/api/events', auth, (req, res) => {
   const event = {
     id: id(), name: String(name).trim(), venue: parsed.venue, approval, albumOpen: false,
     checkinCode: crypto.randomBytes(4).toString('hex').toUpperCase(),
-    createdBy: req.user.id, createdAt: now(),
+    faceCollectionId: null, createdBy: req.user.id, createdAt: now(),
   };
   data.events.push(event);
   data.memberships.push({ id: id(), eventId: event.id, userId: req.user.id, role: 'admin', status: 'approved', joinedAt: now() });
@@ -360,14 +392,21 @@ app.delete('/api/events/:eventId/members/:userId', auth, (req, res) => {
   res.json({ ok: true });
 });
 
-// ---------- album control (V1-06) ----------
+// ---------- album control and readiness (V1-06, V2-01) ----------
 app.post('/api/events/:eventId/album', auth, (req, res) => {
   const m = getMembership(req, res, req.params.eventId, ['admin']);
   if (!m) return;
   const e = find(data.events, 'id', m.eventId);
-  e.albumOpen = req.body?.open === true; // only an explicit Admin action changes this
+  e.albumOpen = req.body?.open === true; // only an explicit Admin action changes this (AC4, AC5)
   save();
-  res.json({ albumOpen: e.albumOpen });
+  // Opening never waits for AI. Unready photos are simply left out, and Admin is warned (AC1, AC3).
+  res.json({ albumOpen: e.albumOpen, ...readinessOf(e.id) });
+});
+
+app.get('/api/events/:eventId/readiness', auth, (req, res) => {
+  const m = getMembership(req, res, req.params.eventId, ['admin']);
+  if (!m) return;
+  res.json(readinessOf(m.eventId));
 });
 
 // ---------- venue verification (V1-07) ----------
@@ -381,8 +420,8 @@ app.post('/api/events/:eventId/verify-venue', auth, (req, res) => {
   res.json({ verified: true, method: check.method });
 });
 
-// ---------- photo upload (V1-07, V1-08) ----------
-app.post('/api/events/:eventId/photos', auth, upload.single('photo'), (req, res) => {
+// ---------- upload and AI processing (V1-07, V1-08, V2-02, V2-03) ----------
+app.post('/api/events/:eventId/photos', auth, upload.single('photo'), wrap(async (req, res) => {
   const m = getMembership(req, res, req.params.eventId, ['guest', 'photographer']);
   if (!m) return discard(req.file);
   if (!req.file) return fail(res, 400, 'Please choose an image to upload.');
@@ -396,7 +435,7 @@ app.post('/api/events/:eventId/photos', auth, upload.single('photo'), (req, res)
       return fail(res, 403, 'Venue verification is required before guests can upload.');
     }
     verifiedBy = check.method;
-  } // Photographer uploads are exempt from Guest venue verification.
+  } // Photographer uploads are exempt from Guest venue verification (V1-08).
 
   const subEventId = req.body.subEventId || null;
   if (subEventId && !subEventsOf(event.id).some((s) => s.id === subEventId)) {
@@ -404,16 +443,50 @@ app.post('/api/events/:eventId/photos', auth, upload.single('photo'), (req, res)
     return fail(res, 400, 'That sub-event does not belong to this event.');
   }
 
+  const jpeg = await normalizeUpload(req.file);
+  discard(req.file);
+  if (!jpeg) return fail(res, 400, 'That file is not a readable photo.');
+  const originalFile = `${id()}.jpg`;
+  await fsp.writeFile(storedPath('originals', originalFile), jpeg);
+
   const photo = {
-    id: id(), eventId: event.id, subEventId, uploaderId: req.user.id, uploaderRole: m.role,
-    verifiedBy, filename: req.file.filename, mimetype: req.file.mimetype, doNotPublish: false, createdAt: now(),
+    id: id(), eventId: event.id, subEventId, uploaderId: req.user.id, uploaderRole: m.role, verifiedBy,
+    originalFile, processingStatus: 'pending', processingAttempts: 0, processingError: null,
+    faceCount: 0, publicVariant: null, doNotPublish: false, createdAt: now(),
   };
   data.photos.push(photo);
   save();
-  res.status(201).json({ id: photo.id, status: 'done', subEventId });
+  processing.enqueue(photo.id); // AI runs in the background; the upload has already returned
+  res.status(201).json({ id: photo.id, processingStatus: 'pending', subEventId });
+}));
+
+// The uploader's own photos and their processing status (Guest and Photographer only).
+app.get('/api/events/:eventId/my-uploads', auth, (req, res) => {
+  const m = getMembership(req, res, req.params.eventId, ['guest', 'photographer']);
+  if (!m) return;
+  res.json(
+    data.photos
+      .filter((p) => p.eventId === m.eventId && p.uploaderId === req.user.id)
+      .map((p) => ({
+        id: p.id, subEventId: p.subEventId, processingStatus: p.processingStatus,
+        processingError: p.processingError, createdAt: p.createdAt,
+      }))
+  );
 });
 
-// ---------- album browsing (V1-09) ----------
+app.post('/api/photos/:photoId/retry', auth, (req, res) => {
+  const photo = find(data.photos, 'id', req.params.photoId);
+  if (!photo || photo.uploaderId !== req.user.id) return fail(res, 404, 'Photo not found.');
+  if (photo.processingStatus !== 'failed') return fail(res, 400, 'Only photos that failed processing can be retried.');
+  photo.processingStatus = 'pending';
+  photo.processingAttempts = 0;
+  photo.processingError = null;
+  save();
+  processing.enqueue(photo.id);
+  res.json({ id: photo.id, processingStatus: 'pending' });
+});
+
+// ---------- album browsing (V1-09, V2-04) ----------
 // Photographers are write-only: they get 403 here and cannot see the album.
 app.get('/api/events/:eventId/photos', auth, (req, res) => {
   const m = getMembership(req, res, req.params.eventId);
@@ -423,29 +496,46 @@ app.get('/api/events/:eventId/photos', auth, (req, res) => {
   }
   const event = find(data.events, 'id', m.eventId);
   let photos = data.photos.filter((p) => p.eventId === event.id);
-  if (m.role === 'guest') {
-    if (!event.albumOpen) return fail(res, 403, 'The album is currently closed.');
-    photos = photos.filter((p) => !p.doNotPublish); // Do Not Publish is always respected
+
+  if (m.role === 'admin') {
+    return res.json(photos.map((p) => ({
+      id: p.id, subEventId: p.subEventId, createdAt: p.createdAt,
+      processingStatus: p.processingStatus, processingError: p.processingError,
+      faceCount: p.faceCount, doNotPublish: p.doNotPublish,
+    })));
   }
-  res.json(photos.map((p) => ({
-    id: p.id,
-    subEventId: p.subEventId,
-    createdAt: p.createdAt,
-    ...(m.role === 'admin' ? { doNotPublish: p.doNotPublish } : {}),
-  })));
+
+  if (!event.albumOpen) return fail(res, 403, 'The album is currently closed.');
+  // Guests see only photos that are fully processed and not Do Not Publish (AC1, AC3, V1-09 AC5).
+  photos = photos.filter((p) => p.processingStatus === 'ready' && !p.doNotPublish);
+  const matched = new Set(
+    data.viewerMatches.filter((v) => v.userId === req.user.id && v.eventId === event.id).map((v) => v.photoId)
+  );
+  if (req.query.matched === '1') photos = photos.filter((p) => matched.has(p.id));
+  res.json(photos.map((p) => ({ id: p.id, subEventId: p.subEventId, createdAt: p.createdAt, matched: matched.has(p.id) })));
 });
 
-app.get('/api/photos/:photoId/file', auth, (req, res) => {
+// Serves the viewer's permitted variant only. The original is never served (V2-04 AC5).
+app.get('/api/photos/:photoId/variant', auth, wrap(async (req, res) => {
   const photo = find(data.photos, 'id', req.params.photoId);
   const m = photo && membership(photo.eventId, req.user.id);
   if (!m || m.status !== 'approved' || m.role === 'photographer') return fail(res, 404, 'Photo not found.');
+  if (photo.processingStatus !== 'ready' || !photo.publicVariant) return fail(res, 404, 'Photo not found.');
+
   if (m.role === 'guest') {
     const event = find(data.events, 'id', photo.eventId);
     if (!event.albumOpen) return fail(res, 403, 'The album is currently closed.');
     if (photo.doNotPublish) return fail(res, 404, 'Photo not found.');
+    const match = data.viewerMatches.find((v) => v.userId === req.user.id && v.photoId === photo.id);
+    if (match) {
+      // The Guest's own face stays sharp; every other face is blurred.
+      res.type('jpeg').send(await processing.subjectVariant(photo, match.faceIds));
+      return;
+    }
   }
-  res.sendFile(path.join(UPLOAD_DIR, photo.filename));
-});
+  // Unmatched Guests and Admin receive the public variant, where every face is blurred.
+  res.type('jpeg').sendFile(storedPath('variants', photo.publicVariant));
+}));
 
 app.patch('/api/photos/:photoId', auth, (req, res) => {
   const photo = find(data.photos, 'id', req.params.photoId);
@@ -458,8 +548,23 @@ app.patch('/api/photos/:photoId', auth, (req, res) => {
   res.json({ id: photo.id, doNotPublish: photo.doNotPublish });
 });
 
+// ---------- Find My Photos (V2-05) ----------
+app.post('/api/events/:eventId/find-my-photos', auth, wrap(async (req, res) => {
+  const m = getMembership(req, res, req.params.eventId, ['guest']);
+  if (!m) return;
+  const event = find(data.events, 'id', m.eventId);
+  if (!event.albumOpen) return fail(res, 403, 'Find My Photos is available when the album is open.');
+  try {
+    res.json(await processing.findMatches(event, req.user.id));
+  } catch (err) {
+    if (err.code === 'NO_REFERENCE') return fail(res, 400, err.message);
+    console.error(err);
+    fail(res, 503, 'Face matching is unavailable right now. Please try again later.');
+  }
+}));
+
 // ---------- reference photos for Guests, event-scoped (V1-10) ----------
-app.post('/api/events/:eventId/reference-photos', auth, upload.single('photo'), (req, res) => {
+app.post('/api/events/:eventId/reference-photos', auth, upload.single('photo'), wrap(async (req, res) => {
   const m = getMembership(req, res, req.params.eventId, ['guest']);
   if (!m) return discard(req.file);
   if (!req.file) return fail(res, 400, 'Please choose an image.');
@@ -468,11 +573,16 @@ app.post('/api/events/:eventId/reference-photos', auth, upload.single('photo'), 
     discard(req.file);
     return fail(res, 400, `You can keep up to ${LIMITS.referencePhotosPerEvent} reference photos per event. Delete one to add another.`);
   }
-  const ref = { id: id(), eventId: m.eventId, userId: req.user.id, filename: req.file.filename, createdAt: now() };
+  const jpeg = await normalizeUpload(req.file);
+  discard(req.file);
+  if (!jpeg) return fail(res, 400, 'That file is not a readable photo.');
+  const filename = `${id()}.jpg`;
+  await fsp.writeFile(storedPath('references', filename), jpeg);
+  const ref = { id: id(), eventId: m.eventId, userId: req.user.id, filename, createdAt: now() };
   data.referencePhotos.push(ref);
   save();
   res.status(201).json({ id: ref.id });
-});
+}));
 
 app.get('/api/events/:eventId/reference-photos', auth, (req, res) => {
   const m = getMembership(req, res, req.params.eventId, ['guest']);
@@ -485,28 +595,27 @@ app.get('/api/events/:eventId/reference-photos', auth, (req, res) => {
 app.get('/api/reference-photos/:refId/file', auth, (req, res) => {
   const ref = find(data.referencePhotos, 'id', req.params.refId);
   if (!ref || ref.userId !== req.user.id) return fail(res, 404, 'Reference photo not found.');
-  res.sendFile(path.join(UPLOAD_DIR, ref.filename));
+  res.sendFile(storedPath('references', ref.filename));
 });
 
 app.delete('/api/reference-photos/:refId', auth, (req, res) => {
   const ref = find(data.referencePhotos, 'id', req.params.refId);
   if (!ref || ref.userId !== req.user.id) return fail(res, 404, 'Reference photo not found.');
   data.referencePhotos = data.referencePhotos.filter((r) => r !== ref);
-  removeStored(ref.filename);
+  removeStored('references', ref.filename);
   save();
   res.json({ ok: true });
 });
 
 // ---------- errors ----------
 app.use((err, _req, res, _next) => {
-  if (err instanceof multer.MulterError) {
-    return fail(res, 413, 'The image is too large. The limit is 15 MB.');
-  }
-  if (err.type === 'entity.parse.failed') {
-    return fail(res, 400, 'The request could not be read. Please try again.');
-  }
+  if (err instanceof multer.MulterError) return fail(res, 413, 'The image is too large. The limit is 15 MB.');
+  if (err.type === 'entity.parse.failed') return fail(res, 400, 'The request could not be read. Please try again.');
   console.error(err);
   fail(res, 500, 'Something went wrong. Please try again.');
 });
 
-app.listen(PORT, () => console.log(`MomentLens API listening on port ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`MomentLens API v2 listening on port ${PORT}`);
+  processing.recover();
+});

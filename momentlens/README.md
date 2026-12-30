@@ -1,99 +1,112 @@
-# MomentLens: Version 1.0
+# MomentLens: Version 2.0
 
-Event photo and media management, built from the **Phase 1 V1 requirements** only
-(V1-01 to V1-10). AI face detection, face matching, privacy variants and Find My Photos are **not** included; those belong to V2.
+Event photo management with AI face processing. Built from the Phase 1 V1 and V2 stories (V1-01 to V1-10, V2-01 to V2-05) and the Phase 2 component choices (Amazon Rekognition for AI).
+
+## What V2 adds
+
+| Story | What it does | Where |
+| --- | --- | --- |
+| V2-01 Publication readiness | Album readiness summary for Admin. Photos that are not ready stay hidden. Opening never waits for AI. Manual close is immediate. | `processing.js`, `GET /api/events/:id/readiness`, `POST /api/events/:id/album` |
+| V2-02 AI for Guest uploads | After venue verification, the photo is stored, then processed in the background: faces detected and indexed per event. Upload returns at once. | `processing.js`, `faceService.js` |
+| V2-03 AI for Photographer uploads | Same pipeline, with no venue check. Photographers stay write-only. | same |
+| V2-04 Privacy variants | Unmatched viewers and Admin get the **public** copy (every face blurred). A matched Guest gets a **subject** copy (their own face sharp, others blurred). The original is never served. | `imaging.js`, `variant` endpoint |
+| V2-05 Find My Photos | Guest's reference photos searched only within that event's Rekognition collection. Results limited to ready, publishable photos. | `findMatches()`, `find-my-photos` endpoint |
+
+Phase 1 rules that still hold: Photographers cannot browse the album; invitations and venue verification are unchanged; Do Not Publish is always respected; no cross-event matching.
 
 ## Tech stack
 
-| Layer | Choice | Why |
-| --- | --- | --- |
-| Mobile app | React Native with Expo (JavaScript) | Phase 1 describes MomentLens as a mobile application. Matches the team's React Native coursework. |
-| Camera, GPS, QR, library | expo-camera, expo-location, expo-image-picker | Covers in-app capture, venue GPS check and check-in QR scan. |
-| Backend API | Node.js with Express | Simple REST API for roles, invitations, approvals and uploads. |
-| Auth | bcryptjs (password hashing), JSON Web Tokens | Login, and role checks on every request. |
-| Storage | JSON file (`backend/data/db.json`) and local folder (`backend/uploads`) | Runs with no database server. Can move to PostgreSQL later. |
-
-**Amazon Rekognition is not included.** Phase 1 places all face detection and matching in V2, and V1 explicitly
-excludes it. Rekognition's free tier is only useful for those features. Adding it now would break the V1-only scope. It is the right service for the V2 AI work.
+| Layer | Choice |
+| --- | --- |
+| Mobile | React Native with Expo |
+| Backend | Node.js with Express |
+| AI service | Amazon Rekognition (`DetectFaces` is not called separately: `IndexFaces` returns indexed faces, and unindexed detections are also blurred) |
+| Image processing | sharp (normalizes photos, removes EXIF and GPS data, blurs face regions) |
+| Storage | JSON file for data and local folders for images. Phase 2 Part 4B planned RDS and S3; those are not built here. |
 
 ## Project layout
 
 ```
 momentlens/
-├── backend/            Express API (src/server.js, src/db.js)
-└── mobile/             Expo app (App.js, src/screens/*)
+├── backend/
+│   └── src/
+│       ├── server.js        API routes (V1 and V2)
+│       ├── processing.js    Background AI worker, subject variants, Find My Photos
+│       ├── faceService.js   The only module that talks to Rekognition (plus a mock)
+│       ├── imaging.js       sharp: normalize and blur
+│       ├── storage.js       Image folders. Only variants/ can be served.
+│       └── db.js            JSON persistence
+└── mobile/                  Expo app
 ```
 
 ## Run it
 
-### 1. Backend
+### Backend (development, no AWS needed)
 
 ```bash
 cd backend
 npm install
-npm start            # API on http://localhost:4000
+npm start            # uses the mock face provider by default
 ```
 
-Optional environment variables: `PORT`, `JWT_SECRET` (set a real secret for anything shared), `DB_FILE`, `UPLOAD_DIR`.
+The mock provider detects one centred face per photo and matches nothing (unless `MOCK_MATCH_ALL=1`). It exists to test the pipeline. It is not real face detection.
 
-### 2. Mobile app
+### Backend with Amazon Rekognition
+
+1. Create an AWS account and an IAM user with only `rekognition:CreateCollection`, `rekognition:IndexFaces` and `rekognition:SearchFacesByImage`.
+2. Set credentials in the environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), plus `AWS_REGION` (for example `ap-south-1`).
+3. Start with `FACE_PROVIDER=rekognition npm start`.
+4. Turn on the AWS AI services opt-out policy before real event photos are sent (Phase 2, Part 4A.5).
+
+### Mobile app
 
 ```bash
 cd mobile
-npx expo install --fix   # aligns package versions with your installed Expo SDK
+npx expo install --fix
 npm install
 ```
 
-1. Edit `mobile/src/config.js` and set `API_BASE` to your computer's LAN IP (phone and computer on the same Wi-Fi).
-2. Start it: `npm start`, then scan the QR code with Expo Go, or press `a` / `i` for an emulator.
+Set `API_BASE` in `mobile/src/config.js` to your computer's LAN IP, then `npm start`.
 
-Grant camera and location permissions when asked.
+## Privacy design
 
-## How to test the V1 flow
+- Every detected face is blurred in the public copy, including faces Rekognition could not index (`UnindexedFaces`). No face is left sharp by accident.
+- A subject copy keeps sharp **only** the faces that matched that viewer's reference photos. Everyone else in the photo stays blurred.
+- Admin receives the public copy, so Admin never sees unblurred faces through the app.
+- The original (normalized, metadata stripped) is stored on the server and has no route that serves it.
+- Every Rekognition search runs in one event's collection (`momentlens-<eventId>`).
+- A photo that fails processing is never published. The failure is reported to Admin and to the uploader, who can retry.
 
-1. **Register** two accounts (for example an Admin and a Guest). Register a third one to act as a photographer.
-2. **Admin** creates an event, using *Use my current location* for the venue if you are at a test venue. Choose *Admin approves*.
-3. **Admin** adds a sub-event (for example *Mehndi*), then creates a **Guest** code and a **Photographer** code.
-4. **Guest** and **Photographer** join with their codes. Both show *Waiting for approval*.
-5. **Admin** approves both members under *Members*.
-6. **Guest** tries *View album* while it is closed. They are blocked.
-7. **Guest** tries to upload without verifying, then verifies with GPS or the venue QR (shown on the Admin's event screen).
-8. **Photographer** uploads from the library with no venue check.
-9. **Photographer** cannot open the album or the attendee list.
-10. **Admin** opens the album. The Guest can now browse. **Admin** marks one photo *Do Not Publish*. The Guest no longer sees it.
-11. **Guest** adds up to five reference photos per event under *My profile and reference photos*.
+## Testing
 
-Backend smoke tests covering the role and privacy rules were run against a live server (see the status note below).
+Run the script in `backend/test/v2-smoke.mjs` against two servers:
 
-## Mapping to Phase 1 stories
+```bash
+DB_FILE=/tmp/a.json UPLOAD_DIR=/tmp/ua PORT=4101 MOCK_MATCH_ALL=1 npm start &
+DB_FILE=/tmp/b.json UPLOAD_DIR=/tmp/ub PORT=4102 MOCK_FAIL=1 npm start &
+node test/v2-smoke.mjs
+```
 
-| Story | Where it lives |
-| --- | --- |
-| V1-01 Registration and login | `AuthScreen`, `AuthContext`, `/api/auth/*`. Protected routes exist only after login. |
-| V1-02 Role-specific access | `getMembership()` on every route. The role comes from the server, never from the client. |
-| V1-03 Events and sub-events | `EventDetailScreen` (sub-events), `/api/events/*`. Limits enforced on the server. |
-| V1-04 Separate invitations | `/api/events/:id/invitations`. Only Guest or Photographer codes can be created. |
-| V1-05 Join through invitation | `/api/join`. The invitation sets the role. Conflicting roles are rejected. Approval follows the event setting. |
-| V1-06 Open and close album | `/api/events/:id/album`. Only an explicit Admin action changes it. |
-| V1-07 Guest capture and upload | `UploadScreen` (camera works anywhere). `/verify-venue` and upload check QR or GPS. |
-| V1-08 Photographer upload | Library upload in `UploadScreen`. No venue check. Write-only: cannot read the album. |
-| V1-09 Browse album | `AlbumScreen`. Guests see only open-album photos that are not *Do Not Publish*. |
-| V1-10 Profile and reference photos | `ProfileScreen`. Reference photos are scoped to one event and never matched across events. |
+Results from the last run:
 
-## Assumptions to confirm with the team
+- **Server A (mock, matches all):** 34 checks, all passing. Covers upload and background processing, readiness, album open and close, public and subject variants (blur measured on pixels), original never served, Find My Photos, Do Not Publish, event isolation, and every V1 role rule.
+- **Server B (simulated AI outage):** photo ends `failed` after 3 attempts, is hidden from Guests, is reported in readiness, and can be retried.
 
-Phase 1 does not give these numbers or choices. The code uses placeholders:
+**Not yet tested:** the Rekognition code path. It has no credentials in this build, so `faceService.js` (Rekognition) is written against the AWS SDK v3 API but has not been called. Run one real photo through it before relying on it.
 
-- **Limits:** 5 events per Admin, 10 sub-events per event, 5 reference photos per event, venue radius 20 m to 5 km (default 150 m). Change them in `LIMITS` in `backend/src/server.js`.
-- **Registration fields:** name, email, password only. Phase 1 mentions "required registration information" without listing it.
-- **Admins cannot upload photos.** Phase 1 does not say whether they can.
-- **Do Not Publish** is a per-photo flag set by the Admin.
-- **Upload status:** photos are marked done on success. Failed uploads stay in the queue for retry.
-- **Venue GPS** is an Admin-set point. The check is a plain distance test, not a GPS accuracy check.
+The mobile screens were syntax-checked but not run on a device.
 
-## Status and known gaps
+## Assumptions to confirm
 
-- The backend was tested against a running server with scripted checks of role rules, venue verification, album control and Do Not Publish.
-- The mobile screens were syntax-checked, but **not run on a device or emulator**. Expect small fixes when you first run it. Check the Expo and library APIs against the current docs if anything breaks.
-- Passwords and tokens are for development. Set `JWT_SECRET`, use HTTPS, and move to a real database before any real deployment.
-- Photos are stored unencrypted on local disk.
+- Phase 1 gives no numbers for limits. Current values: 5 events per Admin, 10 sub-events, 5 reference photos per event, venue radius 20 m to 5 km.
+- A matched Guest's subject copy keeps **only that Guest's** matched faces sharp.
+- Admin sees the public copy, not originals.
+- Photos are processed one at a time in one worker. Fine for a student project. A real queue would be needed for many simultaneous events.
+- Rekognition match threshold is 90% (`FACE_MATCH_THRESHOLD`). Phase 2 says to choose it from testing on event photos.
+
+## Not done
+
+- Theme from the Phase 2 screenshots (see the hand-off note). All colours are in `mobile/src/ui.js`, so the theme can be changed in one place.
+- Amazon Cognito, RDS, S3 and SES from Phase 2 Part 4B. The app still uses its own login, JSON storage and local disk.
+- Collection deletion when an event ends (Phase 2 risk control).
+- Automated tests run by a CI job.

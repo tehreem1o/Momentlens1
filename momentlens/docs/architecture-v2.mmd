@@ -1,0 +1,12 @@
+flowchart TB
+  Browser[React Client] --> API[Express REST API]
+  API --> Auth[Authentication and Role Checks]
+  API --> Events[Event Module]
+  API --> Photos[Photo Module]
+  Photos --> Files[(Private Photo Storage)]
+  Photos --> AI[AI Description Adapter]
+  AI --> Gemini[Google Gemini Vision API]
+  Auth --> Users[(MongoDB Users)]
+  Events --> EventDB[(MongoDB Events)]
+  Photos --> PhotoDB[(MongoDB Photos and AI Metadata)]
+  AI -. failure fallback .-> Photos

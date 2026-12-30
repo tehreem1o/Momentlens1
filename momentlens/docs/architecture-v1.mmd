@@ -1,0 +1,9 @@
+flowchart TB
+  Browser[React Client] --> API[Express REST API]
+  API --> Auth[Authentication Middleware]
+  API --> Events[Event Module]
+  API --> Photos[Photo Module]
+  Auth --> Users[(MongoDB Users)]
+  Events --> EventDB[(MongoDB Events)]
+  Photos --> PhotoDB[(MongoDB Photos)]
+  Photos --> Files[(Local Upload Storage)]

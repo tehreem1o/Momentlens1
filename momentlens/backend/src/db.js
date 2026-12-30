@@ -1,5 +1,5 @@
-// Simple JSON-file persistence so the V1 app runs without a database server.
-// Swap for PostgreSQL/SQLite in a later iteration if needed.
+// Simple JSON-file persistence so the app runs without a database server.
+// Swap for PostgreSQL later (Phase 2 Part 4B) if needed.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -13,6 +13,8 @@ const EMPTY = {
   invitations: [],
   photos: [],
   referencePhotos: [],
+  faceRecords: [],   // V2: one row per detected face (faceId is null for faces Rekognition did not index)
+  viewerMatches: [], // V2: Find My Photos results, per Guest, per event
 };
 
 function load() {
